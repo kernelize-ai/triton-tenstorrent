@@ -12,6 +12,39 @@
 
 using namespace mlir;
 
+namespace mlir::triton::npu {
+
+Value getPtrByteOffset(Value convertedPtr) {
+  // Walk, rather than peel a single layer: the conversion framework readily
+  // produces chains (memref -> !tt.ptr -> i32) when several patterns each
+  // bridge part of the gap between the offset and the buffer type.
+  while (convertedPtr) {
+    if (isa<IntegerType>(convertedPtr.getType()))
+      return convertedPtr;
+
+    auto castOp = convertedPtr.getDefiningOp<UnrealizedConversionCastOp>();
+    if (!castOp || castOp.getInputs().size() != 1)
+      return Value();
+    convertedPtr = castOp.getInputs()[0];
+  }
+  return Value();
+}
+
+Value lookThroughMaterialization(Value v, Type wanted) {
+  while (v) {
+    if (v.getType() == wanted)
+      return v;
+
+    auto castOp = v.getDefiningOp<UnrealizedConversionCastOp>();
+    if (!castOp || castOp.getInputs().size() != 1)
+      return Value();
+    v = castOp.getInputs()[0];
+  }
+  return Value();
+}
+
+} // namespace mlir::triton::npu
+
 namespace mlir::arith {
 
 Value createConstantI1(Location loc, OpBuilder &rewriter, bool v) {

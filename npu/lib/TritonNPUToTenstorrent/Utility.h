@@ -23,6 +23,21 @@ constexpr int kNumBlocks = 2;
 constexpr int kThreadId = 3;
 } // namespace PerCoreArgOffsets
 
+// A converted tt.ptr carries a byte offset relative to its base buffer; the
+// base itself is recovered structurally at the load/store. The type converter
+// still gives such a value a buffer type, so the offset reaches a pattern
+// wrapped in the materialization casts the conversion framework inserts to
+// bridge the two. This unwraps them and returns the integer offset, or a null
+// Value if the chain holds no offset at all (i.e. it is a bare base pointer).
+Value getPtrByteOffset(Value convertedPtr);
+
+// Values that cross between the control and data planes reach a pattern behind
+// the materialization casts the conversion framework inserts to bridge the two
+// representations, and the outermost type is whichever one the framework needed
+// last -- not necessarily the one carrying the payload. Walks such a chain for
+// a value of type `wanted`, returning null if the chain holds none.
+Value lookThroughMaterialization(Value v, Type wanted);
+
 } // namespace npu
 } // namespace triton
 

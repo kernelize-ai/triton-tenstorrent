@@ -84,41 +84,40 @@ static Value initValue(OpBuilder &b, Location loc, ReduceKind reduceKind) {
   llvm_unreachable("invalid ReduceKind");
 }
 
-/// Emit operations to fill a D2M tile with the value `1.0`.
-static Value fillOnes(OpBuilder &b, Location loc, Type tileType) {
-  assert(isa<FloatType>(cast<ttcore::TileType>(tileType).getElementType()) &&
-         "fillOnes requires a float tile type");
-  Value one =
-      arith::ConstantOp::create(b, loc, b.getF32FloatAttr(1.0f)).getResult();
-  Value scalerTile = d2m::TileFillOp::create(b, loc, tileType, one).getResult();
-  return scalerTile;
+/// The float tile reductions take a scaling tile; the integer ones lower via
+/// `tile_sfpu_reduce_*`, which do not.
+static bool needsScaler(ReduceKind reduceKind) {
+  return reduceKind == ReduceKind::SumFloat ||
+         reduceKind == ReduceKind::MaxFloat;
 }
 
 /// Emit a D2M tile reduction operation corresponding to the given `ReduceKind`.
 /// This assumes we have already calculated the appropriate shapes for `srcTile`
 /// and `dstTile` and the appropriate `reduceDimAttr` for the reduction axis.
 ///
+/// `scalerTile` is the scaling tile B of the float reductions and must be null
+/// for the integer ones.
+///
 /// Known reduction operations:
-///   SumFloat -> d2m.tile_reduce_sum (with scaling tile B = tile_fill(1.0))
-///   MaxFloat -> d2m.tile_reduce_max (with scaling tile B = tile_fill(1.0))
+///   SumFloat -> d2m.tile_reduce_sum (with scaling tile B)
+///   MaxFloat -> d2m.tile_reduce_max (with scaling tile B)
 ///   SumInt   -> d2m.tile_sfpu_reduce_sum
 ///   MaxInt   -> d2m.tile_sfpu_reduce_max
 static Value reduceTile(OpBuilder &b, Location loc, Value srcTile,
-                        Value dstTile, d2m::ReduceDimAttr reduceDimAttr,
+                        Value scalerTile, Value dstTile,
+                        d2m::ReduceDimAttr reduceDimAttr,
                         ReduceKind reduceKind) {
+  assert(static_cast<bool>(scalerTile) == needsScaler(reduceKind) &&
+         "scaling tile must be provided exactly for the float reductions");
   switch (reduceKind) {
-  case ReduceKind::SumFloat: {
-    auto ones = fillOnes(b, loc, srcTile.getType());
+  case ReduceKind::SumFloat:
     return d2m::TileReduceSumOp::create(b, loc, dstTile.getType(), srcTile,
-                                        ones, dstTile, reduceDimAttr)
+                                        scalerTile, dstTile, reduceDimAttr)
         .getResult();
-  }
-  case ReduceKind::MaxFloat: {
-    auto ones = fillOnes(b, loc, srcTile.getType());
+  case ReduceKind::MaxFloat:
     return d2m::TileReduceMaxOp::create(b, loc, dstTile.getType(), srcTile,
-                                        ones, dstTile, reduceDimAttr)
+                                        scalerTile, dstTile, reduceDimAttr)
         .getResult();
-  }
   case ReduceKind::SumInt:
     return d2m::TileSFPUReduceSumOp::create(b, loc, dstTile.getType(), srcTile,
                                             dstTile, reduceDimAttr)
@@ -129,6 +128,58 @@ static Value reduceTile(OpBuilder &b, Location loc, Value srcTile,
         .getResult();
   }
   llvm_unreachable("invalid ReduceKind");
+}
+
+/// A tile reduction leaves its result in the positions the reduction collapsed
+/// onto -- a row, a column, or a single element -- not spread over the tile. So
+/// every reduction is followed by the `tile_bcast` that spreads it back out,
+/// mirroring the TTIRToD2M lowering.
+static d2m::TileBcastType bcastTypeFor(d2m::ReduceDim reduceDim) {
+  switch (reduceDim) {
+  case d2m::ReduceDim::R:
+    // R reduces the last dim (W), leaving one value per row in column 0;
+    // replicate it across the columns.
+    return d2m::TileBcastType::Col;
+  case d2m::ReduceDim::C:
+    // C reduces the second-to-last dim (H), leaving one value per column in
+    // row 0; replicate it down the rows.
+    return d2m::TileBcastType::Row;
+  case d2m::ReduceDim::RC:
+    return d2m::TileBcastType::Scalar;
+  }
+  llvm_unreachable("invalid ReduceDim");
+}
+
+/// Allocate an L1 buffer of `shape` tiles. Buffers built here become circular
+/// buffers later in the pipeline, which the D2MToTTKernel reduce lowering
+/// requires of the tiles it is handed: it traces each operand back to the CB
+/// backing it.
+static Value allocTileBuffer(OpBuilder &b, Location loc,
+                             ArrayRef<int64_t> shape, ttcore::TileType tileType,
+                             Attribute memorySpace) {
+  auto cbLayout = ttcore::CBLayoutAttr::get(shape, tileType, /*buffers=*/2);
+  auto memRefType = MemRefType::get(shape, tileType, cbLayout, memorySpace);
+  return memref::AllocOp::create(b, loc, memRefType).getResult();
+}
+
+/// Fill every tile of `buffer` with `value`.
+static void fillTileBuffer(OpBuilder &b, Location loc, Value buffer,
+                           ttcore::TileType tileType, Value value) {
+  auto rank =
+      static_cast<int64_t>(cast<MemRefType>(buffer.getType()).getRank());
+  linalg::GenericOp::create(
+      b, loc,
+      /*resultTypes=*/TypeRange{},
+      /*inputs=*/ValueRange{},
+      /*outputs=*/ValueRange{buffer},
+      ArrayRef<AffineMap>{
+          AffineMap::getMultiDimIdentityMap(rank, b.getContext())},
+      SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+      [&](OpBuilder &nested, Location nestedLoc, ValueRange /*args*/) {
+        Value tile = d2m::TileFillOp::create(nested, nestedLoc, tileType, value)
+                         .getResult();
+        linalg::YieldOp::create(nested, nestedLoc, tile);
+      });
 }
 
 /// Convert `tt.reduce` operation to Tenstorrent `d2m.tile_reduce_*` operations.
@@ -179,72 +230,106 @@ struct ConvertReduceOp : public OpConversionPattern<triton::ReduceOp> {
       return rewriter.notifyMatchFailure(
           op, "only last two dims supported for tile-level reduce");
 
+    // The scaling tile is indexed at [0, 0] for every step of the iteration, so
+    // it needs a rank-2 indexing map; everything below assumes the rank-2 grids
+    // the type converter produces.
+    if (rank != 2)
+      return rewriter.notifyMatchFailure(op, "expected a rank-2 tile grid");
+
     // Output shape: RC reduces within the tile so the grid shape is unchanged;
-    // R/C reduce drop the reduced axis from the grid shape.
-    SmallVector<int64_t> outShape;
-    if (reduceDim == d2m::ReduceDim::RC)
-      outShape.assign(srcMemRefType.getShape().begin(),
-                      srcMemRefType.getShape().end());
-    else
-      for (int64_t i = 0; i < rank; ++i)
-        if (i != axis)
-          outShape.push_back(srcMemRefType.getShape()[i]);
+    // R/C collapse the reduced axis to one tile. Following TTIRToD2M, the axis
+    // is kept rather than dropped so that grids stay rank-consistent.
+    SmallVector<int64_t> outShape(srcMemRefType.getShape().begin(),
+                                  srcMemRefType.getShape().end());
+    if (reduceDim != d2m::ReduceDim::RC)
+      outShape[axis] = 1;
 
-    // Allocate the output buffer. TODO: must we manually zero-initialise these
-    // CBs or can we rely on hardware zeroing?
-    auto outCBLayout = ttcore::CBLayoutAttr::get(outShape, tileType,
-                                                 /*buffers=*/2);
-    auto outMemRefType = MemRefType::get(outShape, tileType, outCBLayout,
-                                         srcMemRefType.getMemorySpace());
-    Value outMemRef =
-        memref::AllocOp::create(rewriter, loc, outMemRefType).getResult();
+    Attribute memorySpace = srcMemRefType.getMemorySpace();
 
-    // Initialize output buffer with the correct initial value: the minimum
-    // value for `max` and zero for `sum`.
-    auto outRank = static_cast<int64_t>(outShape.size());
-    linalg::GenericOp::create(
-        rewriter, loc,
-        /*resultTypes=*/TypeRange{},
-        /*inputs=*/ValueRange{},
-        /*outputs=*/ValueRange{outMemRef},
-        ArrayRef<AffineMap>{AffineMap::getMultiDimIdentityMap(outRank, ctx)},
-        SmallVector<utils::IteratorType>(outRank,
-                                         utils::IteratorType::parallel),
-        [&](OpBuilder &b, Location innerLoc, ValueRange /*args*/) {
-          Value init = initValue(b, innerLoc, *reduceKind);
-          Value initTile =
-              d2m::TileFillOp::create(b, innerLoc, tileType, init).getResult();
-          linalg::YieldOp::create(b, innerLoc, initTile);
-        });
+    // The accumulator, seeded with the identity of the reduction: negative
+    // infinity for `max` and zero for `sum`.
+    Value accMemRef =
+        allocTileBuffer(rewriter, loc, outShape, tileType, memorySpace);
+    fillTileBuffer(rewriter, loc, accMemRef, tileType,
+                   initValue(rewriter, loc, *reduceKind));
 
-    // Build indexing maps and iterator types.  For RC the grid iteration is
+    // The float reductions scale as they go and take a tile of ones for it.
+    // This has to be a buffer of its own rather than a `tile_fill` inside the
+    // region below: D2MToTTKernel resolves the operand to the circular buffer
+    // backing it, and a tile materialized inside the region has none.
+    Value scalerMemRef;
+    if (needsScaler(*reduceKind)) {
+      scalerMemRef = allocTileBuffer(rewriter, loc, /*shape=*/{1, 1}, tileType,
+                                     memorySpace);
+      fillTileBuffer(rewriter, loc, scalerMemRef, tileType,
+                     arith::ConstantOp::create(rewriter, loc,
+                                               rewriter.getF32FloatAttr(1.0f))
+                         .getResult());
+    }
+
+    // Build indexing maps and iterator types. For RC the grid iteration is
     // fully parallel (the within-tile reduction is encoded in reduceDim). For
     // R/C one grid dimension is a reduction iterator.
     AffineMap srcMap = AffineMap::getMultiDimIdentityMap(rank, ctx);
-    AffineMap outMap;
+    AffineMap accMap;
     SmallVector<utils::IteratorType> iterTypes(rank,
                                                utils::IteratorType::parallel);
     if (reduceDim == d2m::ReduceDim::RC) {
-      outMap = srcMap; // Same grid shape, no grid-level reduction.
+      accMap = srcMap; // Same grid shape, no grid-level reduction.
     } else {
-      SmallVector<AffineExpr> outExprs;
+      SmallVector<AffineExpr> accExprs;
       for (int64_t i = 0; i < rank; ++i)
-        if (i != axis)
-          outExprs.push_back(getAffineDimExpr(i, ctx));
-      outMap = AffineMap::get(rank, /*symbolCount=*/0, outExprs, ctx);
+        accExprs.push_back(i == axis ? rewriter.getAffineConstantExpr(0)
+                                     : getAffineDimExpr(i, ctx));
+      accMap = AffineMap::get(rank, /*symbolCount=*/0, accExprs, ctx);
       iterTypes[axis] = utils::IteratorType::reduction;
     }
+
+    SmallVector<Value> reduceInputs{srcMemRef};
+    SmallVector<AffineMap> reduceMaps{srcMap};
+    if (scalerMemRef) {
+      AffineExpr zero = rewriter.getAffineConstantExpr(0);
+      reduceInputs.push_back(scalerMemRef);
+      reduceMaps.push_back(
+          AffineMap::get(rank, /*symbolCount=*/0, {zero, zero}, ctx));
+    }
+    reduceMaps.push_back(accMap);
+
     linalg::GenericOp::create(
         rewriter, loc,
         /*resultTypes=*/TypeRange{},
-        /*inputs=*/ValueRange{srcMemRef},
-        /*outputs=*/ValueRange{outMemRef}, ArrayRef<AffineMap>{srcMap, outMap},
-        iterTypes, [&](OpBuilder &b_, Location innerLoc, ValueRange args) {
-          // args[0] = src tile (A); args[1] = out tile (C accumulator)
+        /*inputs=*/reduceInputs,
+        /*outputs=*/ValueRange{accMemRef}, reduceMaps, iterTypes,
+        [&](OpBuilder &b, Location innerLoc, ValueRange args) {
+          // args = [src tile (A), scaling tile (B) if any, acc tile (C)]
           auto reduceDimAttr = d2m::ReduceDimAttr::get(ctx, reduceDim);
-          Value result = reduceTile(b_, innerLoc, args[0], args[1],
-                                    reduceDimAttr, *reduceKind);
-          linalg::YieldOp::create(b_, innerLoc, result);
+          Value scalerTile = scalerMemRef ? args[1] : Value();
+          Value result = reduceTile(b, innerLoc, args[0], scalerTile,
+                                    args.back(), reduceDimAttr, *reduceKind);
+          linalg::YieldOp::create(b, innerLoc, result);
+        });
+
+    // Spread the reduced value back out, so that the elementwise ops consuming
+    // this result see it in every lane rather than only in the row, column or
+    // element the reduction collapsed onto. Reading through `accMap` and
+    // writing through the identity replicates across the grid as well as within
+    // each tile, so the result carries the source's full shape.
+    Value outMemRef = allocTileBuffer(rewriter, loc, srcMemRefType.getShape(),
+                                      tileType, memorySpace);
+    linalg::GenericOp::create(
+        rewriter, loc,
+        /*resultTypes=*/TypeRange{},
+        /*inputs=*/ValueRange{accMemRef},
+        /*outputs=*/ValueRange{outMemRef}, ArrayRef<AffineMap>{accMap, srcMap},
+        SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+        [&](OpBuilder &b, Location innerLoc, ValueRange args) {
+          auto bcastTypeAttr =
+              d2m::TileBcastTypeAttr::get(ctx, bcastTypeFor(reduceDim));
+          Value result =
+              d2m::TileBcastOp::create(b, innerLoc, args[1].getType(), args[0],
+                                       bcastTypeAttr)
+                  .getResult();
+          linalg::YieldOp::create(b, innerLoc, result);
         });
 
     rewriter.replaceOp(op, outMemRef);

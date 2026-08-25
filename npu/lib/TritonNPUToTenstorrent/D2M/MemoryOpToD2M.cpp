@@ -234,11 +234,14 @@ struct ConvertLoadOp : public OpConversionPattern<triton::LoadOp> {
         tileShape, memRef.getElementType(), MemRefLayoutAttrInterface{},
         ttcore::MemorySpaceAttr::get(context, ttcore::MemorySpace::DeviceL1));
 
-    auto conversionCastOp =
-        dyn_cast_or_null<UnrealizedConversionCastOp>(ptr.getDefiningOp());
-    assert(conversionCastOp && "expected tt.ptr lowering chain to end in "
-                               "integer offset for load ptr argument");
-    Value tileOffsetBytes = conversionCastOp.getInputs()[0];
+    llvm::errs() << "load ptr: " << ptr << "\ndef: " << *ptr.getDefiningOp()
+                 << "\n";
+
+    Value tileOffsetBytes = getPtrByteOffset(ptr);
+    if (!tileOffsetBytes)
+      return rewriter.notifyMatchFailure(
+          op, "expected tt.ptr lowering chain to end in an integer offset for "
+              "the load ptr argument");
     Value tileOffset = arith::DivSIOp::create(
         rewriter, loc, tileOffsetBytes,
         arith::createConstantI32(loc, rewriter, tileType.getSizeBytes()));
@@ -264,15 +267,13 @@ struct ConvertStoreOp : public OpConversionPattern<triton::StoreOp> {
   LogicalResult
   matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    MLIRContext *context = getContext();
     Location loc = op.getLoc();
 
-    Value ptr = adaptor.getPtr();
-    auto conversionCastOp =
-        dyn_cast_or_null<UnrealizedConversionCastOp>(ptr.getDefiningOp());
-    assert(conversionCastOp && "expected tt.ptr lowering chain to end in "
-                               "integer offset for load ptr argument");
-    Value tileOffsetBytes = conversionCastOp.getInputs()[0];
+    Value tileOffsetBytes = getPtrByteOffset(adaptor.getPtr());
+    if (!tileOffsetBytes)
+      return rewriter.notifyMatchFailure(
+          op, "expected tt.ptr lowering chain to end in an integer offset for "
+              "the store ptr argument");
     Value src = adaptor.getValue();
     auto srcMemRef = cast<MemRefType>(src.getType());
     auto tileType = cast<ttcore::TileType>(srcMemRef.getElementType());

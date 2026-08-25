@@ -35,6 +35,19 @@ struct CurrentBlockConversion
   }
 };
 
+// The Triton grid arrives as SPMD uniforms; the number of blocks (programs)
+// launched is the product of its dimensions. Emitted repeatedly below, CSE
+// collapses the duplicates.
+static Value getNumBlocks(ConversionPatternRewriter &rewriter, Location loc,
+                          Operation *op) {
+  func::FuncOp func = op->getParentOfType<func::FuncOp>();
+  assert(func && "expected op to have MLIR func dialect FuncOp parent during "
+                 "Triton NPU to D2M op lowering");
+  Value tritonGridX = getSpmdArg(func, SpmdArg::x_grid);
+  Value tritonGridY = getSpmdArg(func, SpmdArg::y_grid);
+  return arith::MulIOp::create(rewriter, loc, tritonGridX, tritonGridY);
+}
+
 // Derive each core's block range from the Triton grid instead of passing block
 // start/end as per-kernel args. The Triton grid dimensions arrive as uniforms
 // (SPMD args); we map that grid onto the device grid and split blocks as evenly
@@ -80,13 +93,7 @@ struct BlockStartOpConversion : public OpConversionPattern<cpu::BlockStartOp> {
             rewriter, loc, yLogicalIndex,
             arith::createConstantI32(loc, rewriter, deviceGridWidth)));
 
-    func::FuncOp func = op->getParentOfType<func::FuncOp>();
-    assert(func && "expected op to have MLIR func dialect FuncOp parent during "
-                   "Triton NPU to D2M op lowering");
-    Value tritonGridX = getSpmdArg(func, SpmdArg::x_grid);
-    Value tritonGridY = getSpmdArg(func, SpmdArg::y_grid);
-    Value numBlocks =
-        arith::MulIOp::create(rewriter, loc, tritonGridX, tritonGridY);
+    Value numBlocks = getNumBlocks(rewriter, loc, op);
 
     Value numCoresVal = arith::createConstantI32(loc, rewriter, numCoresConst);
     Value baseBlocksPerCore =
@@ -127,13 +134,7 @@ struct BlockEndOpConversion : public OpConversionPattern<cpu::BlockEndOp> {
     SmallVector<int64_t> deviceGrid = llvm::to_vector(gridAttr.getShape());
     assert(deviceGrid.size() == 2 && "expected rank-2 device grid");
 
-    func::FuncOp func = op->getParentOfType<func::FuncOp>();
-    assert(func && "expected op to have MLIR func dialect FuncOp parent during "
-                   "Triton NPU to D2M op lowering");
-    Value tritonGridX = getSpmdArg(func, SpmdArg::x_grid);
-    Value tritonGridY = getSpmdArg(func, SpmdArg::y_grid);
-    Value numBlocks =
-        arith::MulIOp::create(rewriter, loc, tritonGridX, tritonGridY);
+    Value numBlocks = getNumBlocks(rewriter, loc, op);
 
     const int64_t deviceGridWidth = deviceGrid[0];
     const int64_t deviceGridHeight = deviceGrid[1];
@@ -178,6 +179,28 @@ struct BlockEndOpConversion : public OpConversionPattern<cpu::BlockEndOp> {
   }
 };
 
+// tl.num_programs(axis) is the size of the launch grid, i.e. the number of
+// Triton blocks -- not the number of cores.
+struct GetNumProgramsOpConversion
+    : public OpConversionPattern<triton::GetNumProgramsOp> {
+  using OpConversionPattern<triton::GetNumProgramsOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::GetNumProgramsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // MakePersistentKernel flattens the grid to 1-D: every tt.get_program_id
+    // becomes the linear block index regardless of axis, so only axis 0 has a
+    // consistent meaning here.
+    if (adaptor.getAxis() != ProgramIDDim::X)
+      return rewriter.notifyMatchFailure(
+          op, "only axis 0 is supported: the persistent kernel lowering "
+              "flattens the Triton grid to 1-D");
+
+    rewriter.replaceOp(op, getNumBlocks(rewriter, op.getLoc(), op));
+    return success();
+  }
+};
+
 } // namespace
 
 void populateSPMDOpConversionPattern(TypeConverter &typeConverter,
@@ -186,6 +209,8 @@ void populateSPMDOpConversionPattern(TypeConverter &typeConverter,
   patterns.add<BlockStartOpConversion>(typeConverter, patterns.getContext());
   patterns.add<BlockEndOpConversion>(typeConverter, patterns.getContext());
   patterns.add<CurrentBlockConversion>(typeConverter, patterns.getContext());
+  patterns.add<GetNumProgramsOpConversion>(typeConverter,
+                                           patterns.getContext());
 }
 
 } // namespace experimental
