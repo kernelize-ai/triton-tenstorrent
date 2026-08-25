@@ -1,7 +1,9 @@
 #include "PatternTritonNPUToTenstorrent.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -17,6 +19,34 @@ namespace npu {
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 namespace {
+
+// A tt.ptr lowers to a byte offset relative to its base buffer; the base itself
+// is never carried in the converted value, it is recovered structurally at the
+// load/store (PointerInfoAnalysis on the TTKernel path, traceToBasePtr on the
+// D2M path). So a tt.addptr accumulates `offsetOf(ptr) + offset * sizeof(elem)`
+// where a bare base contributes nothing. This walks the pre-conversion ptr
+// chain to tell the two apart: anything downstream of another tt.addptr -- a
+// loop-carried pointer included -- already holds an offset, while a kernel
+// argument or a buffer materialized into the kernel is a base.
+static bool ptrCarriesOffset(Value ptr) {
+  while (ptr) {
+    if (auto blockArg = dyn_cast<BlockArgument>(ptr))
+      return !isa<FunctionOpInterface>(blockArg.getOwner()->getParentOp());
+
+    Operation *def = ptr.getDefiningOp();
+    if (isa<AddPtrOp>(def))
+      return true;
+
+    ptr = llvm::TypeSwitch<Operation *, Value>(def)
+              .Case<SplatOp>([](auto o) { return o.getSrc(); })
+              .Case<BroadcastOp, ExpandDimsOp, ReshapeOp, BitcastOp>(
+                  [](auto o) { return o->getOperand(0); })
+              .Case<UnrealizedConversionCastOp>(
+                  [](auto o) { return o.getInputs()[0]; })
+              .Default([](Operation *) { return Value(); });
+  }
+  return false;
+}
 
 struct ConvertAddPtrOp : public OpConversionPattern<AddPtrOp> {
   using OpConversionPattern<AddPtrOp>::OpConversionPattern;
@@ -35,8 +65,18 @@ struct ConvertAddPtrOp : public OpConversionPattern<AddPtrOp> {
       Value offsetInBytes = arith::MulIOp::create(
           rewriter, loc, adaptor.getOffset(),
           arith::createConstantI32(loc, rewriter, elemSize));
-      Value newVal =
-          arith::AddIOp::create(rewriter, loc, adaptor.getPtr(), offsetInBytes);
+      // Adding to a base would mean doing integer arithmetic on a buffer
+      // handle, which has no integer representation on the D2M path -- the
+      // offset alone is the whole lowering.
+      Value newVal = offsetInBytes;
+      if (ptrCarriesOffset(op.getPtr())) {
+        Value incoming = getPtrByteOffset(adaptor.getPtr());
+        if (!incoming)
+          return rewriter.notifyMatchFailure(
+              op, "ptr operand carries an offset but it is not recoverable "
+                  "from the converted value");
+        newVal = arith::AddIOp::create(rewriter, loc, incoming, offsetInBytes);
+      }
       rewriter.replaceOp(op, newVal);
       return success();
     }
@@ -119,6 +159,12 @@ struct ConvertAddPtrOp : public OpConversionPattern<AddPtrOp> {
     Value offset = rewrittenOffsetOps.back();
     LDBG("Computed scalar offset: " << offset);
 
+    // Rewriting the offset chain above left the insertion point next to the ops
+    // it cloned, which for a loop-invariant chain (a tt.make_range, say) is
+    // outside the loop holding this addptr. Everything from here on may depend
+    // on loop-carried values, so build it back at the op.
+    rewriter.setInsertionPoint(op);
+
     // Drop the base addr and just return the offset converted to bytes
     auto ptrType = cast<triton::PointerType>(tensorType.getElementType());
     auto elemType = ptrType.getPointeeType();
@@ -127,14 +173,18 @@ struct ConvertAddPtrOp : public OpConversionPattern<AddPtrOp> {
     offset = arith::MulIOp::create(rewriter, loc, offset, elemSizeValue);
     LDBG("Replace addptr with offset in bytes: " << offset);
 
-    // for addptr ops with a loop carried ptr operand we want to keep the add
-    // TODO: we need a better way of handling this generically - differentiating
-    // between when the addptr operation happens within a TensorAccessor-style
-    // object vs when we need to increment an integer value
-    const bool userRequiresAdd = isa<BlockArgument>(adaptor.getPtr());
-    if (userRequiresAdd) {
-      // replace op with add
-      rewriter.replaceOpWithNewOp<arith::AddIOp>(op, adaptor.getPtr(), offset);
+    // Keep the add when the ptr operand already holds an offset (a loop-carried
+    // pointer, or -- as in a row-strided kernel -- a splat of a pointer that
+    // was itself produced by a scalar addptr); a bare base contributes nothing.
+    // The incoming offset has to be unwrapped first: the type converter gives a
+    // tensor of pointers a buffer type, so it reaches us behind a cast.
+    if (ptrCarriesOffset(op.getPtr())) {
+      Value incoming = getPtrByteOffset(adaptor.getPtr());
+      if (!incoming)
+        return rewriter.notifyMatchFailure(
+            op, "ptr operand carries an offset but it is not recoverable from "
+                "the converted value");
+      rewriter.replaceOpWithNewOp<arith::AddIOp>(op, incoming, offset);
     } else {
       // replace op with offset
       rewriter.replaceOp(op, offset);
